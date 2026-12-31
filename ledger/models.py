@@ -1,0 +1,39 @@
+from django.db import models
+from django.contrib.auth.models import User
+
+
+class Node(models.Model):
+    class Kind(models.TextChoices):
+        ACCOUNT = "account"
+        WALLET = "wallet"
+        INCOME = "income"
+        EXPENSE = "expense"
+
+    owner = models.ForeignKey(User, on_delete=models.CASCADE)
+    name = models.CharField(max_length=60)
+    kind = models.CharField(max_length=10, choices=Kind)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["owner", "kind", "name"], name="unique_node"
+            )
+        ]
+
+
+class Entry(models.Model):
+    debit = models.ForeignKey(Node, on_delete=models.PROTECT, related_name="debits")
+    credit = models.ForeignKey(Node, on_delete=models.PROTECT, related_name="credits")
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    date = models.DateField(db_index=True)
+    note = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0), name="positive_amount"
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(debit=models.F("credit")), name="different_sides"
+            ),
+        ]

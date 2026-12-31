@@ -1,0 +1,37 @@
+# Fold API
+
+Use uv and Python 3.12+ with PostgreSQL. Run commands in this repo from PowerShell.
+
+## Database
+
+This workstation already has an isolated PostgreSQL 18 cluster in .pgdata on loopback port 55433. Django reads the random local password from .pgpass. Keep both private and untracked. After reboot, start it with
+
+    & 'C:/Program Files/PostgreSQL/18/bin/pg_ctl.exe' -D .pgdata -l pg.log -o '-p 55433 -h 127.0.0.1' start
+
+Stop with the same executable and arguments `-D .pgdata stop`.
+
+For a fresh checkout, use Docker Compose instead. Set a persistent local password in your shell and reuse it for that volume.
+
+    $env:PGPASSWORD = Read-Host 'Local database password'
+    $env:PGPORT = '55432'
+    docker compose up -d --wait
+    docker compose exec db pg_isready -U money
+
+The Docker and native databases are independent. To connect to another development server set PGHOST, PGPORT, PGUSER, PGPASSWORD and PGDATABASE. Tests need permission to create a temporary database.
+
+## Run
+
+    uv sync --locked
+    uv run python manage.py migrate
+    uv run python manage.py test
+    uv run python manage.py runserver 127.0.0.1:8000
+
+Start money-management-front separately. Development settings only. Before deployment configure SECRET_KEY, DEBUG=0, allowed hosts, HTTPS, secure cookies and appropriate database privileges.
+
+## Ledger
+
+GET /api/session/ returns user and CSRF token. Send X-CSRFToken with mutations. POST registers or logs in using mode, username and password. PATCH edits first_name and email. DELETE logs out.
+
+POST /api/nodes/ accepts name and kind (account, wallet, income or expense). GET /api/entries/?month=2026-12 returns owned nodes, cumulative balances through month end and that month's entries. POST /api/entries/ accepts debit and credit node IDs, date (YYYY-MM-DD), positive decimal amount as a string and optional note.
+
+Each entry represents two postings with one NUMERIC(18,2) USD amount. Debit increases an asset or expense. Credit decreases an asset or records income. Transfers pair two assets. Database constraints enforce distinct sides and positive amounts. The API enforces ownership and valid node kinds. Use the API for writes. Entry IDs can anchor future receipt attachments and participant allocations. Shared access and splits are outside this version.

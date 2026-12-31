@@ -1,0 +1,145 @@
+from calendar import monthrange
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.contrib.auth import authenticate, login, logout
+from django.contrib.auth.models import User
+from django.contrib.auth.password_validation import validate_password
+from django.db import transaction, IntegrityError
+from django.db.models import Sum
+from django.middleware.csrf import get_token
+from django.views.decorators.csrf import csrf_protect
+from rest_framework import serializers as s
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from .models import Node, Entry
+
+
+class Credentials(s.Serializer):
+    username = s.CharField(
+        max_length=150, validators=User._meta.get_field("username").validators
+    )
+    password = s.CharField(trim_whitespace=False, max_length=256)
+    mode = s.ChoiceField(choices=["login", "register"])
+
+
+class Profile(s.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ["username", "first_name", "email"]
+        read_only_fields = ["username"]
+
+
+@api_view(["GET", "POST", "PATCH", "DELETE"])
+@permission_classes([AllowAny])
+@csrf_protect
+def session(r):
+    user = r.user
+    if r.method == "DELETE":
+        logout(r)
+        user = None
+    elif r.method == "POST":
+        form = Credentials(data=r.data)
+        form.is_valid(raise_exception=True)
+        data = form.validated_data
+        if data.pop("mode") == "register":
+            try:
+                with transaction.atomic():
+                    user = User(username=data["username"])
+                    validate_password(data["password"], user)
+                    user = User.objects.create_user(**data)
+            except IntegrityError:
+                raise s.ValidationError("Username unavailable")
+            except DjangoValidationError as e:
+                raise s.ValidationError(e.messages)
+        else:
+            user = authenticate(r, **data)
+            if not user:
+                raise s.ValidationError("Invalid credentials")
+        login(r, user)
+    elif r.method == "PATCH":
+        if not user.is_authenticated:
+            return Response(status=403)
+        form = Profile(user, data=r.data, partial=True)
+        form.is_valid(raise_exception=True)
+        form.save()
+    return Response(
+        dict(
+            csrf=get_token(r),
+            user=Profile(user).data if user and user.is_authenticated else None,
+        )
+    )
+
+
+class NodeForm(s.ModelSerializer):
+    class Meta:
+        model = Node
+        fields = ["id", "name", "kind"]
+
+
+@api_view(["POST"])
+def nodes(r):
+    form = NodeForm(data=r.data)
+    form.is_valid(raise_exception=True)
+    try:
+        with transaction.atomic():
+            form.save(owner=r.user)
+    except IntegrityError:
+        raise s.ValidationError("Name already used")
+    return Response(form.data, status=201)
+
+
+class Posting(s.ModelSerializer):
+    class Meta:
+        model = Entry
+        fields = ["id", "debit", "credit", "amount", "date", "note"]
+
+    def get_fields(self):
+        fields = super().get_fields()
+        for side in ("debit", "credit"):
+            fields[side].queryset = self.context["nodes"]
+        return fields
+
+    def validate(self, data):
+        d, c = data["debit"], data["credit"]
+        if (
+            d == c
+            or data["amount"] <= 0
+            or d.kind == "income"
+            or c.kind == "expense"
+            or (d.kind == "expense" and c.kind == "income")
+        ):
+            raise s.ValidationError("Invalid posting")
+        return data
+
+
+@api_view(["GET", "POST"])
+@transaction.atomic
+def entries(r):
+    owned = Node.objects.filter(owner=r.user).order_by("id")
+    if r.method == "POST":
+        form = Posting(data=r.data, context={"nodes": owned})
+        form.is_valid(raise_exception=True)
+        form.save()
+        return Response(form.data, status=201)
+    month = s.DateField(input_formats=["%Y-%m"]).run_validation(r.GET.get("month"))
+    history = Entry.objects.filter(
+        debit__owner=r.user,
+        credit__owner=r.user,
+        date__lte=month.replace(day=monthrange(month.year, month.month)[1]),
+    )
+    balances = {}
+    for side, sign in [("debit", 1), ("credit", -1)]:
+        for row in history.values(side).annotate(total=Sum("amount")):
+            key = row[side]
+            balances[key] = balances.get(key, 0) + sign * row["total"]
+    return Response(
+        dict(
+            nodes=NodeForm(owned, many=True).data,
+            balances={k: format(v, ".2f") for k, v in balances.items()},
+            entries=Posting(
+                history.filter(date__gte=month).order_by("-date", "-id"),
+                many=True,
+                context={"nodes": owned},
+            ).data,
+        )
+    )
