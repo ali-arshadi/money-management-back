@@ -37,3 +37,16 @@ class Entry(models.Model):
                 condition=~models.Q(debit=models.F("credit")), name="different_sides"
             ),
         ]
+
+
+class EntryChange(models.Model):
+    """An immutable posting is retired once, with an optional successor."""
+
+    original = models.OneToOneField(
+        Entry, on_delete=models.PROTECT, related_name="retirement"
+    )
+    replacement = models.OneToOneField(
+        Entry, on_delete=models.PROTECT, related_name="revision", null=True
+    )
+    actor = models.ForeignKey(User, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)

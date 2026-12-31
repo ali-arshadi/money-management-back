@@ -11,7 +11,8 @@ from rest_framework import serializers as s
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
-from .models import Node, Entry
+from django.shortcuts import get_object_or_404
+from .models import Node, Entry, EntryChange
 
 
 class Credentials(s.Serializer):
@@ -123,6 +124,7 @@ def entries(r):
         return Response(form.data, status=201)
     month = s.DateField(input_formats=["%Y-%m"]).run_validation(r.GET.get("month"))
     history = Entry.objects.filter(
+        retirement__isnull=True,
         debit__owner=r.user,
         credit__owner=r.user,
         date__lte=month.replace(day=monthrange(month.year, month.month)[1]),
@@ -143,3 +145,47 @@ def entries(r):
             ).data,
         )
     )
+
+
+@api_view(["GET", "PUT", "DELETE"])
+@transaction.atomic
+def entry(r, pk):
+    owned = Entry.objects.filter(debit__owner=r.user, credit__owner=r.user)
+    context = {"nodes": Node.objects.filter(owner=r.user)}
+    if r.method == "GET":
+        current = get_object_or_404(owned, pk=pk)
+        revisions = []
+        for_version = current
+        while (
+            change := EntryChange.objects.filter(replacement=for_version, actor=r.user)
+            .select_related("original")
+            .first()
+        ):
+            revisions.append(
+                {
+                    "changed_at": change.created_at,
+                    "previous": Posting(change.original, context=context).data,
+                }
+            )
+            for_version = change.original
+        return Response(
+            {
+                "entry": Posting(current, context=context).data,
+                "history": revisions,
+                "active": not hasattr(current, "retirement"),
+            }
+        )
+    # Lock before checking retirement so competing writers cannot both replace a posting.
+    original = get_object_or_404(owned.select_for_update(of=("self",)), pk=pk)
+    if EntryChange.objects.filter(original=original).exists():
+        return Response(
+            {"detail": "This transaction has already changed. Refresh and try again."},
+            status=409,
+        )
+    replacement = None
+    if r.method == "PUT":
+        form = Posting(data=r.data, context=context)
+        form.is_valid(raise_exception=True)
+        replacement = form.save()
+    EntryChange.objects.create(original=original, replacement=replacement, actor=r.user)
+    return Response(form.data if replacement else {"deleted": pk})

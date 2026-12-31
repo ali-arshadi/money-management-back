@@ -35,3 +35,13 @@ GET /api/session/ returns user and CSRF token. Send X-CSRFToken with mutations. 
 POST /api/nodes/ accepts name and kind (account, wallet, income or expense). GET /api/entries/?month=2026-12 returns owned nodes, cumulative balances through month end and that month's entries. POST /api/entries/ accepts debit and credit node IDs, date (YYYY-MM-DD), positive decimal amount as a string and optional note.
 
 Each entry represents two postings with one NUMERIC(18,2) USD amount. Debit increases an asset or expense. Credit decreases an asset or records income. Transfers pair two assets. Database constraints enforce distinct sides and positive amounts. The API enforces ownership and valid node kinds. Use the API for writes. Entry IDs can anchor future receipt attachments and participant allocations. Shared access and splits are outside this version.
+
+## Transaction corrections
+
+After switching to the Phase 2 branch, run `uv run python manage.py migrate` before starting Django. Migration 0002 adds the change log without rewriting existing transactions.
+
+- GET /api/entries/{id}/ returns the posting, whether it is active, and earlier versions with edit timestamps.
+- PUT /api/entries/{id}/ accepts the same full posting as POST. Use the returned ID for future edits. Omitted notes are cleared.
+- DELETE /api/entries/{id}/ retires the posting and returns its ID. This is a logical deletion. Original amounts and notes remain in PostgreSQL for audit purposes.
+
+Each correction locks the active posting and records its owner, timestamp and optional replacement in a single database transaction. An already retired ID returns HTTP 409 on another edit or deletion. Other users cannot inspect or retire it. Monthly activity and balances include only active postings. A date change applies to the corrected month and all later closing balances.
