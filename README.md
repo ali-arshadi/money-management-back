@@ -51,3 +51,9 @@ Each correction locks the active posting and records its owner, timestamp and op
 Apply migration 0003 before using these endpoints. POST /api/nodes/ accepts optional opening_balance (decimal string) and opening_date (YYYY-MM-DD, required for nonzero amounts). A nonzero amount creates a read-only posting against a per-user equity node. This affects balances from the specified date without changing income or spending.
 
 PATCH /api/nodes/{id}/ updates the owner's account or wallet name, icon, color or archived flag. Archived balances remain included. Restore an archived account before posting or revising transactions on it.
+
+## Category and comparison API
+
+Registration accepts an optional boolean `starters` (default true) to create 12 income and expense categories in the registration transaction. Existing users keep their categories. For the demo username, the session response includes `demo_month` with the latest active posting month when available.
+
+Use POST /api/nodes/ for new categories and PATCH /api/nodes/<id>/ to change the name, icon, color or archived flag. Archived categories retain their history. GET /api/entries/?month=YYYY-MM returns previous.income and previous.spent as decimal strings for the preceding calendar month. Transfers, opening balances and retired postings are excluded.

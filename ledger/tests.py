@@ -204,3 +204,40 @@ class LedgerTests(TestCase):
         self.assertEqual(create().status_code, 201)
         self.assertEqual(create().status_code, 400)
         self.assertEqual(Entry.objects.count(), 1)
+
+    def test_starters_and_category_settings(self):
+        self.client.logout()
+        data = dict(mode="register", username="starter", password="Autumn-Lake!218")
+        self.assertEqual(self.client.post("/api/session/", data).status_code, 200)
+        nodes = Node.objects.filter(owner__username="starter")
+        self.assertEqual(nodes.count(), 12)
+        n = nodes.get(name="Groceries")
+        url = f"/api/nodes/{n.pk}/"
+        self.assertEqual(
+            self.client.patch(
+                url,
+                dict(icon="food", color="orange", archived=True),
+                content_type="application/json",
+            ).status_code,
+            200,
+        )
+        self.client.force_login(self.u)
+        self.assertEqual(
+            self.client.patch(
+                url, dict(name="Other"), content_type="application/json"
+            ).status_code,
+            404,
+        )
+
+    def test_comparison_and_demo_month(self):
+        self.u.username = "demo"
+        self.u.save()
+        a, w, i, e = self.ids
+        self.post(a, i, "500")
+        self.post(w, a, "200")
+        self.post(e, w, "20.30")
+        self.assertEqual(
+            self.client.get("/api/session/").json()["demo_month"], "2026-12"
+        )
+        result = self.client.get("/api/entries/?month=2027-01").json()
+        self.assertEqual(result["previous"], {"income": "500.00", "spent": "20.30"})

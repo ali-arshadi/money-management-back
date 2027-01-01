@@ -1,3 +1,5 @@
+from datetime import timedelta
+from django.db.models import Q
 from calendar import monthrange
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth import authenticate, login, logout
@@ -15,7 +17,44 @@ from django.shortcuts import get_object_or_404
 from .models import Node, Entry, EntryChange
 
 
+STARTERS = [
+    ("Salary", "income", "salary", "teal"),
+    ("Freelance", "income", "work", "blue"),
+    ("Interest", "income", "growth", "violet"),
+    ("Bonus", "income", "gift", "amber"),
+    ("Groceries", "expense", "basket", "teal"),
+    ("Rent", "expense", "home", "violet"),
+    ("Transport", "expense", "bus", "blue"),
+    ("Utilities", "expense", "bolt", "amber"),
+    ("Dining", "expense", "food", "rose"),
+    ("Health", "expense", "health", "cyan"),
+    ("Entertainment", "expense", "cinema", "pink"),
+    ("Gifts", "expense", "gift", "orange"),
+]
+CATEGORY_ICONS = [
+    "salary",
+    "work",
+    "growth",
+    "home",
+    "basket",
+    "bus",
+    "bolt",
+    "food",
+    "health",
+    "cinema",
+    "gift",
+    "study",
+    "travel",
+    "clothing",
+    "pet",
+    "fitness",
+    "tag",
+]
+ACCOUNT_ICONS = ["bank", "wallet", "card", "cash", "savings"]
+
+
 class Credentials(s.Serializer):
+    starters = s.BooleanField(default=True)
     username = s.CharField(
         max_length=150, validators=User._meta.get_field("username").validators
     )
@@ -42,12 +81,26 @@ def session(r):
         form = Credentials(data=r.data)
         form.is_valid(raise_exception=True)
         data = form.validated_data
+        starters = data.pop("starters")
         if data.pop("mode") == "register":
             try:
                 with transaction.atomic():
                     user = User(username=data["username"])
                     validate_password(data["password"], user)
                     user = User.objects.create_user(**data)
+                    if starters:
+                        Node.objects.bulk_create(
+                            [
+                                Node(
+                                    owner=user,
+                                    name=name,
+                                    kind=kind,
+                                    icon=icon,
+                                    color=color,
+                                )
+                                for name, kind, icon, color in STARTERS
+                            ]
+                        )
             except IntegrityError:
                 raise s.ValidationError("Username unavailable")
             except DjangoValidationError as e:
@@ -63,8 +116,21 @@ def session(r):
         form = Profile(user, data=r.data, partial=True)
         form.is_valid(raise_exception=True)
         form.save()
+    latest = None
+    if user and user.is_authenticated and user.username == "demo":
+        last = (
+            Entry.objects.filter(
+                debit__owner=user, credit__owner=user, retirement__isnull=True
+            )
+            .order_by("-date")
+            .values_list("date", flat=True)
+            .first()
+        )
+        if last:
+            latest = last.strftime("%Y-%m")
     return Response(
         dict(
+            demo_month=latest,
             csrf=get_token(r),
             user=Profile(user).data if user and user.is_authenticated else None,
         )
@@ -72,12 +138,18 @@ def session(r):
 
 
 class AccountSettings(s.ModelSerializer):
-    icon = s.ChoiceField(
-        choices=["bank", "wallet", "card", "cash", "savings"], required=False
-    )
+    icon = s.ChoiceField(choices=ACCOUNT_ICONS + CATEGORY_ICONS, required=False)
     color = s.ChoiceField(
-        choices=["teal", "blue", "violet", "amber", "rose"], required=False
+        choices=["teal", "blue", "violet", "amber", "rose", "cyan", "pink", "orange"],
+        required=False,
     )
+
+    def validate(self, data):
+        kind = self.instance.kind if self.instance else data["kind"]
+        icons = ACCOUNT_ICONS if kind in ("account", "wallet") else CATEGORY_ICONS
+        if "icon" in data and data["icon"] not in icons:
+            raise s.ValidationError("Choose an icon for this type.")
+        return data
 
     class Meta:
         model = Node
@@ -90,7 +162,7 @@ def account(r, pk):
     node = get_object_or_404(
         Node.objects.select_for_update(),
         owner=r.user,
-        kind__in=["account", "wallet"],
+        kind__in=["account", "wallet", "income", "expense"],
         pk=pk,
     )
     form = AccountSettings(node, data=r.data, partial=True)
@@ -112,6 +184,7 @@ class NodeForm(AccountSettings):
     opening_date = s.DateField(write_only=True, required=False)
 
     def validate(self, data):
+        super().validate(data)
         if data.get("opening_balance"):
             if data["kind"] not in ("account", "wallet"):
                 raise s.ValidationError(
@@ -209,6 +282,18 @@ def entries(r):
         credit__owner=r.user,
         date__lte=month.replace(day=monthrange(month.year, month.month)[1]),
     )
+    previous_end = (
+        month - timedelta(days=1) if month.year > 1 or month.month > 1 else None
+    )
+    previous = None
+    if previous_end:
+        totals = history.filter(
+            date__range=(previous_end.replace(day=1), previous_end)
+        ).aggregate(
+            income=Sum("amount", filter=Q(credit__kind="income")),
+            spent=Sum("amount", filter=Q(debit__kind="expense")),
+        )
+        previous = {key: format(value or 0, ".2f") for key, value in totals.items()}
     balances = {}
     for side, sign in [("debit", 1), ("credit", -1)]:
         for row in history.values(side).annotate(total=Sum("amount")):
@@ -216,6 +301,7 @@ def entries(r):
             balances[key] = balances.get(key, 0) + sign * row["total"]
     return Response(
         dict(
+            previous=previous,
             nodes=NodeForm(owned, many=True).data,
             balances={k: format(v, ".2f") for k, v in balances.items()},
             entries=Posting(
@@ -258,7 +344,9 @@ def entry(r, pk):
     # Lock before checking retirement so competing writers cannot both replace a posting.
     original = get_object_or_404(owned.select_for_update(of=("self",)), pk=pk)
     if original.debit.archived or original.credit.archived:
-        raise s.ValidationError("Restore the account before changing its transactions.")
+        raise s.ValidationError(
+            "Restore the account or category before changing its transactions."
+        )
     if "equity" in (original.debit.kind, original.credit.kind):
         raise s.ValidationError(
             "Opening balances cannot be changed as regular transactions."
