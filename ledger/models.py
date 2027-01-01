@@ -8,8 +8,12 @@ class Node(models.Model):
         WALLET = "wallet"
         INCOME = "income"
         EXPENSE = "expense"
+        EQUITY = "equity"
 
     owner = models.ForeignKey(User, on_delete=models.CASCADE)
+    archived = models.BooleanField(default=False)
+    icon = models.CharField(max_length=16, blank=True)
+    color = models.CharField(max_length=12, default="teal")
     name = models.CharField(max_length=60)
     kind = models.CharField(max_length=10, choices=Kind)
 

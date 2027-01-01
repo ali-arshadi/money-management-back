@@ -71,10 +71,82 @@ def session(r):
     )
 
 
-class NodeForm(s.ModelSerializer):
+class AccountSettings(s.ModelSerializer):
+    icon = s.ChoiceField(
+        choices=["bank", "wallet", "card", "cash", "savings"], required=False
+    )
+    color = s.ChoiceField(
+        choices=["teal", "blue", "violet", "amber", "rose"], required=False
+    )
+
     class Meta:
         model = Node
-        fields = ["id", "name", "kind"]
+        fields = ["id", "name", "archived", "icon", "color"]
+
+
+@api_view(["PATCH"])
+@transaction.atomic
+def account(r, pk):
+    node = get_object_or_404(
+        Node.objects.select_for_update(),
+        owner=r.user,
+        kind__in=["account", "wallet"],
+        pk=pk,
+    )
+    form = AccountSettings(node, data=r.data, partial=True)
+    form.is_valid(raise_exception=True)
+    try:
+        with transaction.atomic():
+            form.save()
+    except IntegrityError:
+        raise s.ValidationError("Name already used")
+    return Response(form.data)
+
+
+class NodeForm(AccountSettings):
+    kind = s.ChoiceField(choices=["account", "wallet", "income", "expense"])
+    archived = s.BooleanField(read_only=True)
+    opening_balance = s.DecimalField(
+        max_digits=18, decimal_places=2, write_only=True, required=False
+    )
+    opening_date = s.DateField(write_only=True, required=False)
+
+    def validate(self, data):
+        if data.get("opening_balance"):
+            if data["kind"] not in ("account", "wallet"):
+                raise s.ValidationError(
+                    "Only accounts and wallets can have opening balances."
+                )
+            if not data.get("opening_date"):
+                raise s.ValidationError("Choose an opening date.")
+        return data
+
+    def create(self, data):
+        amount = data.pop("opening_balance", 0)
+        date = data.pop("opening_date", None)
+        node = super().create(data)
+        if amount:
+            equity, _ = Node.objects.get_or_create(
+                owner=node.owner, kind="equity", name="Opening balance"
+            )
+            debit, credit = (node, equity) if amount > 0 else (equity, node)
+            Entry.objects.create(
+                debit=debit,
+                credit=credit,
+                amount=abs(amount),
+                date=date,
+                note="Opening balance",
+            )
+        return node
+
+    class Meta:
+        model = Node
+        fields = [
+            *AccountSettings.Meta.fields,
+            "kind",
+            "opening_balance",
+            "opening_date",
+        ]
 
 
 @api_view(["POST"])
@@ -102,6 +174,14 @@ class Posting(s.ModelSerializer):
 
     def validate(self, data):
         d, c = data["debit"], data["credit"]
+        locked = list(
+            self.context["nodes"]
+            .filter(pk__in=[d.pk, c.pk])
+            .order_by("pk")
+            .select_for_update()
+        )
+        if any(n.archived or n.kind == "equity" for n in locked):
+            raise s.ValidationError("Choose active accounts and categories.")
         if (
             d == c
             or data["amount"] <= 0
@@ -177,6 +257,12 @@ def entry(r, pk):
         )
     # Lock before checking retirement so competing writers cannot both replace a posting.
     original = get_object_or_404(owned.select_for_update(of=("self",)), pk=pk)
+    if original.debit.archived or original.credit.archived:
+        raise s.ValidationError("Restore the account before changing its transactions.")
+    if "equity" in (original.debit.kind, original.credit.kind):
+        raise s.ValidationError(
+            "Opening balances cannot be changed as regular transactions."
+        )
     if EntryChange.objects.filter(original=original).exists():
         return Response(
             {"detail": "This transaction has already changed. Refresh and try again."},

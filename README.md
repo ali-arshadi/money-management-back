@@ -45,3 +45,9 @@ After switching to the Phase 2 branch, run `uv run python manage.py migrate` bef
 - DELETE /api/entries/{id}/ retires the posting and returns its ID. This is a logical deletion. Original amounts and notes remain in PostgreSQL for audit purposes.
 
 Each correction locks the active posting and records its owner, timestamp and optional replacement in a single database transaction. An already retired ID returns HTTP 409 on another edit or deletion. Other users cannot inspect or retire it. Monthly activity and balances include only active postings. A date change applies to the corrected month and all later closing balances.
+
+## Account and wallet lifecycle
+
+Apply migration 0003 before using these endpoints. POST /api/nodes/ accepts optional opening_balance (decimal string) and opening_date (YYYY-MM-DD, required for nonzero amounts). A nonzero amount creates a read-only posting against a per-user equity node. This affects balances from the specified date without changing income or spending.
+
+PATCH /api/nodes/{id}/ updates the owner's account or wallet name, icon, color or archived flag. Archived balances remain included. Restore an archived account before posting or revising transactions on it.

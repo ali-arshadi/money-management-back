@@ -44,6 +44,7 @@ class LedgerTests(TestCase):
             (i, e),
             (e, i),
             (other.pk, a),
+            (a, w, "0"),
             (a, w, "-1"),
             (a, w, "0.001"),
         ]:
@@ -110,3 +111,96 @@ class LedgerTests(TestCase):
         self.client.force_login(other)
         for method in ["get", "put", "delete"]:
             self.assertEqual(getattr(self.client, method)(url).status_code, 404)
+
+    def test_account_lifecycle(self):
+        data = dict(
+            name="Travel",
+            kind="wallet",
+            opening_balance="-45.67",
+            opening_date="2026-12-01",
+        )
+
+        def create(data):
+            return self.client.post(
+                "/api/nodes/", data, content_type="application/json"
+            )
+
+        self.assertEqual(create({**data, "kind": "equity"}).status_code, 400)
+        self.assertEqual(create({**data, "kind": "expense"}).status_code, 400)
+        node = create(data).json()
+        url = f"/api/nodes/{node['id']}/"
+
+        def report(month):
+            return self.client.get("/api/entries/?month=" + month).json()
+
+        self.assertFalse(report("2026-11")["balances"])
+        book = report("2026-12")
+        self.assertEqual(book["balances"][str(node["id"])], "-45.67")
+        posting = book["entries"][0]
+        self.assertEqual(self.post(self.ids[0], posting["debit"]).status_code, 400)
+        self.assertEqual(
+            self.client.delete(f"/api/entries/{posting['id']}/").status_code, 400
+        )
+
+        def patch(**kwargs):
+            return self.client.patch(url, kwargs, content_type="application/json")
+
+        self.assertEqual(patch(icon="bad").status_code, 400)
+        self.assertEqual(
+            patch(name="Trip", icon="cash", color="blue", archived=True).status_code,
+            200,
+        )
+        self.assertEqual(self.post(node["id"], self.ids[2]).status_code, 400)
+        self.assertEqual(report("2027-01")["balances"], book["balances"])
+        self.assertEqual(patch(archived=False).status_code, 200)
+        self.assertEqual(self.post(node["id"], self.ids[2]).status_code, 201)
+        self.client.force_login(User.objects.create_user("stranger"))
+        self.assertEqual(patch(name="Other").status_code, 404)
+
+    def test_exact_cents_and_archived_history(self):
+        a, _, income, _ = self.ids
+        first = self.post(a, income, "0.10").json()
+        self.assertEqual(self.post(a, income, "0.20").status_code, 201)
+        report = "/api/entries/?month=2026-12"
+        before = self.client.get(report).json()
+        self.assertEqual(before["balances"][str(a)], "0.30")
+        self.assertEqual(before["balances"][str(income)], "-0.30")
+        self.assertEqual(
+            self.client.patch(
+                f"/api/nodes/{a}/", {"archived": True}, content_type="application/json"
+            ).status_code,
+            200,
+        )
+        url = f"/api/entries/{first['id']}/"
+        self.assertEqual(self.client.delete(url).status_code, 400)
+        self.assertEqual(
+            self.client.put(
+                url, {**first, "amount": "15.00"}, content_type="application/json"
+            ).status_code,
+            400,
+        )
+        after = self.client.get(report).json()
+        self.assertEqual(after["balances"], before["balances"])
+        self.assertEqual(after["entries"], before["entries"])
+
+    def test_rejected_accounts_do_not_create_postings(self):
+        data = dict(
+            name="Travel",
+            kind="account",
+            opening_balance="50.00",
+            opening_date="2026-12-01",
+        )
+
+        def create(**changes):
+            return self.client.post(
+                "/api/nodes/", {**data, **changes}, content_type="application/json"
+            )
+
+        for name in ["", "  "]:
+            self.assertEqual(create(name=name).status_code, 400)
+        self.assertEqual(create(opening_balance="1.001").status_code, 400)
+        self.assertEqual(create(opening_date="").status_code, 400)
+        self.assertEqual(Entry.objects.count(), 0)
+        self.assertEqual(create().status_code, 201)
+        self.assertEqual(create().status_code, 400)
+        self.assertEqual(Entry.objects.count(), 1)
